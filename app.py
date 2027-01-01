@@ -10,7 +10,7 @@ from google import genai
 
 app = Flask(__name__)
 
-# Environment Variables (Render Dashboard mein set karein)
+# Environment Variables (Render Dashboard mein set kiye hue)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
@@ -18,7 +18,6 @@ CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
 # Hostinger Webhook (solarcarehub.in)
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://solarcarehub.in/webhook_blog.php")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "solarcare_secret_2027")
-# IndexNow API Key (optional, Bing/Yandex instant indexing ke liye)
 INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -38,23 +37,28 @@ def init_db():
                 site_name TEXT NOT NULL,
                 topic TEXT,
                 title TEXT NOT NULL,
-                meta_title TEXT,
-                meta_description TEXT,
-                slug TEXT,
-                focus_keyword TEXT,
                 excerpt TEXT,
                 content_html TEXT,
-                schema_json TEXT,
                 word_count INTEGER DEFAULT 0,
                 fact_check_score REAL DEFAULT 0.90,
                 issues_count INTEGER DEFAULT 0,
-                issues_note TEXT,
                 status TEXT DEFAULT 'review',
-                published_url TEXT,
-                indexing_status TEXT DEFAULT 'pending',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        # Purani table mein missing columns automatically add karein
+        extra_cols = [
+            ("meta_title", "TEXT"),
+            ("meta_description", "TEXT"),
+            ("slug", "TEXT"),
+            ("focus_keyword", "TEXT"),
+            ("schema_json", "TEXT"),
+            ("issues_note", "TEXT"),
+            ("published_url", "TEXT"),
+            ("indexing_status", "TEXT DEFAULT 'pending'")
+        ]
+        for col, col_type in extra_cols:
+            cur.execute(f"ALTER TABLE articles ADD COLUMN IF NOT EXISTS {col} {col_type};")
         conn.commit()
         cur.close()
         conn.close()
@@ -65,11 +69,14 @@ init_db()
 
 # 1. Google News RSS se Latest Trending Topic Auto-Search
 def fetch_latest_topic(niche_query):
-    url = f"https://news.google.com/rss/search?q={requests.utils.quote(niche_query)}&hl=en-IN&gl=IN&ceid=IN:en"
-    feed = feedparser.parse(url)
-    if feed.entries:
-        return feed.entries[0].title
-    return niche_query
+    try:
+        url = f"https://news.google.com/rss/search?q={requests.utils.quote(niche_query)}&hl=en-IN&gl=IN&ceid=IN:en"
+        feed = feedparser.parse(url)
+        if feed.entries:
+            return feed.entries[0].title
+    except Exception as e:
+        print("RSS Error:", e)
+    return "Solar panel cleaning tips and maintenance in India"
 
 # 2. IndexNow Instant Indexing (Bing, Yandex, DuckDuckGo)
 def ping_indexnow(page_url):
@@ -81,8 +88,8 @@ def ping_indexnow(page_url):
         if r.status_code in (200, 202):
             return "sitemap + indexnow_ok"
         return f"sitemap_ok (indexnow {r.status_code})"
-    except Exception as e:
-        return f"sitemap_ok (indexnow err)"
+    except Exception:
+        return "sitemap_ok (indexnow err)"
 
 # 3. Gemini SEO + AEO + GEO Content Generator + Fact-Check
 def generate_article(site_name, topic):
@@ -198,7 +205,7 @@ DASHBOARD_HTML = """
       <div class="meta">
         {{ a.site_name }} · {{ a.word_count }} words · topic {{ a.topic }} · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
         {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
-        {% if a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
+        {% if a.indexing_status and a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
       </div>
       <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
       {% if a.published_url %}
@@ -256,39 +263,51 @@ DASHBOARD_HTML = """
 def home():
     articles = []
     if DATABASE_URL:
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 30;")
-        articles = cur.fetchall()
-        cur.close()
-        conn.close()
+        try:
+            conn = get_db()
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 30;")
+            articles = cur.fetchall()
+            cur.close()
+            conn.close()
+        except Exception as e:
+            return f"<h3>Database Error:</h3><pre>{e}</pre>", 500
     review_count = sum(1 for a in articles if a["status"] == "review")
     return render_template_string(DASHBOARD_HTML, articles=articles, review_count=review_count)
 
 @app.route("/generate", methods=["POST"])
 def generate():
-    site_name = request.form.get("site_name", "solarcarehub.in")
-    topic = request.form.get("topic", "").strip()
-    if not topic:
-        topic = fetch_latest_topic("solar panel cleaning maintenance India")
-    generate_article(site_name, topic)
-    return '<script>window.location.href="/";</script>'
+    try:
+        site_name = request.form.get("site_name", "solarcarehub.in")
+        topic = request.form.get("topic", "").strip()
+        if not topic:
+            topic = fetch_latest_topic("solar panel cleaning maintenance India")
+        generate_article(site_name, topic)
+        return '<script>window.location.href="/";</script>'
+    except Exception as e:
+        return f"<h3>Generate Error:</h3><pre>{e}</pre><br><a href='/'>← Back</a>", 500
 
 @app.route("/auto-find")
 def auto_find():
-    site_name = request.args.get("site", "solarcarehub.in")
-    niche = request.args.get("niche", "solar panel cleaning India")
-    topic = fetch_latest_topic(niche)
-    generate_article(site_name, topic)
-    return '<script>window.location.href="/";</script>'
+    try:
+        site_name = request.args.get("site", "solarcarehub.in")
+        niche = request.args.get("niche", "solar panel cleaning India")
+        topic = fetch_latest_topic(niche)
+        generate_article(site_name, topic)
+        return '<script>window.location.href="/";</script>'
+    except Exception as e:
+        return f"<h3>Auto Find Error:</h3><pre>{e}</pre><br><a href='/'>← Back</a>", 500
 
 @app.route("/api/cron-run")
 def cron_run():
     if request.args.get("key") != CRON_SECRET:
         return jsonify({"error": "Unauthorized"}), 401
-    topic = fetch_latest_topic("solar panel maintenance India")
-    generate_article("solarcarehub.in", topic)
-    return jsonify({"status": "draft_created", "topic": topic})
+    try:
+        topic = fetch_latest_topic("solar panel maintenance India")
+        generate_article("solarcarehub.in", topic)
+        return jsonify({"status": "draft_created", "topic": topic})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/publish", methods=["POST"])
 def publish():
@@ -299,14 +318,12 @@ def publish():
     slug = request.form.get("slug")
     content_html = request.form.get("content_html")
 
-    # Fetch schema_json from DB
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT schema_json FROM articles WHERE id=%s", (article_id,))
     row = cur.fetchone()
     schema_json = row["schema_json"] if row else ""
 
-    # Push to solarcarehub.in webhook
     payload = {
         "secret": WEBHOOK_SECRET,
         "title": title,
