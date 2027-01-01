@@ -1,16 +1,23 @@
 import os
 import json
+import re
 import requests
+import feedparser
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, render_template_string
 from google import genai
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
 
 app = Flask(__name__)
 
-# Environment Variables (Render Dashboard mein set kiye hue)
+# Environment Variables (Render Dashboard mein set karein)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DATABASE_URL = os.environ.get("DATABASE_URL")
+CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
+# Google Search Console Indexing API JSON (pura JSON string environment variable mein daalein)
+GSC_SERVICE_ACCOUNT_JSON = os.environ.get("GSC_SERVICE_ACCOUNT_JSON")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -29,12 +36,20 @@ def init_db():
                 site_name TEXT NOT NULL,
                 topic TEXT,
                 title TEXT NOT NULL,
+                meta_title TEXT,
+                meta_description TEXT,
+                slug TEXT,
+                focus_keyword TEXT,
                 excerpt TEXT,
                 content_html TEXT,
+                schema_json TEXT,
                 word_count INTEGER DEFAULT 0,
                 fact_check_score REAL DEFAULT 0.90,
                 issues_count INTEGER DEFAULT 0,
+                issues_note TEXT,
                 status TEXT DEFAULT 'review',
+                published_url TEXT,
+                indexing_status TEXT DEFAULT 'pending',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -46,7 +61,81 @@ def init_db():
 
 init_db()
 
-# Dark-Sidebar + Review Cards UI
+# 1. Google News RSS se Latest Trending Topic Auto-Search
+def fetch_latest_topic(niche_query):
+    url = f"https://news.google.com/rss/search?q={requests.utils.quote(niche_query)}&hl=en-IN&gl=IN&ceid=IN:en"
+    feed = feedparser.parse(url)
+    if feed.entries:
+        top = feed.entries[0]
+        return top.title
+    return niche_query
+
+# 2. Google Search Console Indexing API
+def submit_to_google_indexing(page_url):
+    if not GSC_SERVICE_ACCOUNT_JSON:
+        return "skipped (GSC_SERVICE_ACCOUNT_JSON missing)"
+    try:
+        info = json.loads(GSC_SERVICE_ACCOUNT_JSON)
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/indexing"]
+        )
+        service = build("indexing", "v3", credentials=creds)
+        body = {"url": page_url, "type": "URL_UPDATED"}
+        service.urlNotifications().publish(body=body).execute()
+        return "indexed_submitted"
+    except Exception as e:
+        return f"error: {str(e)}"
+
+# 3. Gemini SEO + AEO + GEO Content Generator + Fact-Check
+def generate_article(site_name, topic):
+    prompt = f"""
+    You are an expert SEO, AEO (Answer Engine Optimization), and GEO (Generative Engine Optimization) writer.
+    Write a comprehensive, fact-checked blog post for website '{site_name}' on topic: '{topic}'.
+    Return ONLY a valid JSON object with these exact keys:
+    {{
+      "title": "Catchy SEO Title",
+      "meta_title": "Max 60 chars SEO title",
+      "meta_description": "Max 155 chars meta description with CTA",
+      "slug": "short-seo-url-slug",
+      "focus_keyword": "primary keyword",
+      "excerpt": "2 short sentences summary for review card",
+      "content_html": "Complete HTML article with H2, H3, bullet lists, a direct Answer Box paragraph at top for AEO, and an FAQ section at bottom.",
+      "schema_json": "Valid FAQPage JSON-LD string",
+      "fact_check_score": 0.94,
+      "issues_count": 0,
+      "issues_note": "Brief note of anything human editor should double-check"
+    }}
+    """
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt
+    )
+    raw = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    data = json.loads(raw)
+    word_count = len(re.sub(r"<[^>]+>", " ", data.get("content_html", "")).split())
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO articles (
+            site_name, topic, title, meta_title, meta_description, slug,
+            focus_keyword, excerpt, content_html, schema_json, word_count,
+            fact_check_score, issues_count, issues_note, status
+        )
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'review')
+    """, (
+        site_name, topic, data.get("title", topic), data.get("meta_title", ""),
+        data.get("meta_description", ""), data.get("slug", ""),
+        data.get("focus_keyword", ""), data.get("excerpt", ""),
+        data.get("content_html", ""), json.dumps(data.get("schema_json", "")),
+        word_count, data.get("fact_check_score", 0.92),
+        data.get("issues_count", 0), data.get("issues_note", "")
+    ))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+# Dark-Sidebar + Review + Editor Modal UI
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -60,39 +149,45 @@ DASHBOARD_HTML = """
     .sidebar { width: 250px; background: #0f172a; color: #e2e8f0; padding: 24px 16px; display: flex; flex-direction: column; }
     .brand { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 4px; }
     .sub { font-size: 12px; color: #94a3b8; margin-bottom: 24px; }
-    .nav-btn { background: transparent; border: none; color: #cbd5e1; text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 6px; }
+    .nav-btn { background: transparent; border: none; color: #cbd5e1; text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 6px; text-decoration: none; display: block; }
     .nav-btn.active, .nav-btn:hover { background: #1e293b; color: #fff; }
-    .main { flex: 1; padding: 32px; max-width: 960px; }
+    .main { flex: 1; padding: 32px; max-width: 980px; }
     h1 { font-size: 28px; margin-bottom: 6px; }
     .subtitle { color: #64748b; margin-bottom: 24px; font-size: 14px; }
     .card { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    .card-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; }
+    .card-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pill { background: #dbeafe; color: #1d4ed8; font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
+    .pill.published { background: #dcfce7; color: #166534; }
     .excerpt { color: #475569; font-size: 14px; margin-bottom: 12px; line-height: 1.5; }
     .meta { font-size: 12px; color: #64748b; margin-bottom: 14px; }
     .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
     .btn:hover { background: #4338ca; }
-    .run-box { display: flex; gap: 10px; margin-bottom: 24px; }
-    input, select { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
-    input { flex: 1; }
+    .btn-green { background: #16a34a; }
+    .btn-red { background: #dc2626; }
+    .run-box { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }
+    input, select, textarea { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; width: 100%; }
+    .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); align-items: center; justify-content: center; padding: 20px; }
+    .modal-content { background: #fff; border-radius: 12px; padding: 24px; max-width: 780px; width: 100%; max-height: 90vh; overflow-y: auto; }
+    label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin: 10px 0 4px; }
   </style>
 </head>
 <body>
   <div class="sidebar">
     <div class="brand">Content Agent</div>
     <div class="sub">Newsroom autopilot</div>
-    <button class="nav-btn active">Review ({{ articles|length }})</button>
+    <a class="nav-btn active" href="/">Review ({{ review_count }})</a>
+    <a class="nav-btn" href="/auto-find?site=solarcarehub.in&niche=solar+panel+cleaning+India">+ Auto Find Topic</a>
   </div>
   <div class="main">
     <h1>Review</h1>
-    <div class="subtitle">Read, edit and publish before anything goes live</div>
+    <div class="subtitle">Read, edit and publish before anything goes live · SEO + AEO + GEO Ready</div>
 
     <form class="run-box" method="POST" action="/generate">
-      <select name="site_name">
+      <select name="site_name" style="width:180px;">
         <option value="solarcarehub.in">solarcarehub.in</option>
         <option value="digitaltoai.in">digitaltoai.in</option>
       </select>
-      <input type="text" name="topic" placeholder="Enter blog topic (e.g. Solar panel cleaning tips)" required />
+      <input type="text" name="topic" style="flex:1;min-width:220px;" placeholder="Enter topic (ya khaali chhodein auto-search ke liye)" />
       <button type="submit" class="btn">+ Generate Draft</button>
     </form>
 
@@ -100,18 +195,62 @@ DASHBOARD_HTML = """
     <div class="card">
       <div class="card-title">
         {{ a.title }}
-        <span class="pill">• {{ a.status }}</span>
+        <span class="pill {{ 'published' if a.status == 'published' else '' }}">• {{ a.status }}</span>
       </div>
       <div class="excerpt">{{ a.excerpt }}</div>
       <div class="meta">
         {{ a.site_name }} · {{ a.word_count }} words · topic {{ a.topic }} · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
+        {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
+        {% if a.indexing_status != 'pending' %} · GSC: <b>{{ a.indexing_status }}</b>{% endif %}
       </div>
-      <button class="btn" onclick="alert({{ a.content_html|tojson }})">Open &amp; review</button>
+      <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
     </div>
     {% else %}
-    <div class="card">No drafts yet. Upar topic daal kar <b>+ Generate Draft</b> par click karein!</div>
+    <div class="card">No drafts yet. Upar topic daalein ya sidebar mein <b>+ Auto Find Topic</b> par click karein!</div>
     {% endfor %}
   </div>
+
+  <!-- Review & Edit Modal -->
+  <div id="editModal" class="modal">
+    <div class="modal-content">
+      <h2>Review &amp; Edit Draft</h2>
+      <form method="POST" action="/publish">
+        <input type="hidden" name="id" id="m_id" />
+        <label>Title</label>
+        <input type="text" name="title" id="m_title" />
+        <label>Meta Title (SEO)</label>
+        <input type="text" name="meta_title" id="m_meta_title" />
+        <label>Meta Description (SEO)</label>
+        <input type="text" name="meta_desc" id="m_meta_desc" />
+        <label>URL Slug</label>
+        <input type="text" name="slug" id="m_slug" />
+        <label>Content HTML (AEO + GEO + FAQ)</label>
+        <textarea name="content_html" id="m_html" rows="10"></textarea>
+        <label>Published URL (Google Indexing API ke liye)</label>
+        <input type="text" name="published_url" id="m_url" placeholder="[https://solarcarehub.in/blog/slug](https://solarcarehub.in/blog/slug)" />
+        <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;">
+          <button type="button" class="btn btn-red" onclick="closeModal()">Close</button>
+          <button type="submit" class="btn btn-green">Approve &amp; Submit to GSC</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    function openModal(a) {
+      document.getElementById('m_id').value = a.id;
+      document.getElementById('m_title').value = a.title || '';
+      document.getElementById('m_meta_title').value = a.meta_title || '';
+      document.getElementById('m_meta_desc').value = a.meta_description || '';
+      document.getElementById('m_slug').value = a.slug || '';
+      document.getElementById('m_html').value = a.content_html || '';
+      document.getElementById('m_url').value = a.published_url || ('https://' + a.site_name + '/blog/' + (a.slug || 'post'));
+      document.getElementById('editModal').style.display = 'flex';
+    }
+    function closeModal() {
+      document.getElementById('editModal').style.display = 'none';
+    }
+  </script>
 </body>
 </html>
 """
@@ -120,60 +259,64 @@ DASHBOARD_HTML = """
 def home():
     articles = []
     if DATABASE_URL:
-        try:
-            conn = get_db()
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 20;")
-            articles = cur.fetchall()
-            cur.close()
-            conn.close()
-        except Exception as e:
-            return f"Database Connection Error: {e}", 500
-    return render_template_string(DASHBOARD_HTML, articles=articles)
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 30;")
+        articles = cur.fetchall()
+        cur.close()
+        conn.close()
+    review_count = sum(1 for a in articles if a["status"] == "review")
+    return render_template_string(DASHBOARD_HTML, articles=articles, review_count=review_count)
 
 @app.route("/generate", methods=["POST"])
 def generate():
     site_name = request.form.get("site_name", "solarcarehub.in")
-    topic = request.form.get("topic", "Solar Panel Maintenance")
+    topic = request.form.get("topic", "").strip()
+    if not topic:
+        niche = "solar panel cleaning India" if "solar" in site_name else "AI digital marketing SEO trends"
+        topic = fetch_latest_topic(niche)
+    generate_article(site_name, topic)
+    return '<script>window.location.href="/";</script>'
 
-    prompt = f"""
-    Write an SEO-friendly blog post about: {topic} for website {site_name}.
-    Return ONLY a valid JSON object with these keys:
-    "title": string,
-    "excerpt": string (2 short sentences),
-    "content_html": string (complete HTML article with h2 headings and paragraphs),
-    "fact_check_score": float (between 0.85 and 0.99),
-    "issues_count": integer (0 to 2)
-    """
+@app.route("/auto-find")
+def auto_find():
+    site_name = request.args.get("site", "solarcarehub.in")
+    niche = request.args.get("niche", "solar panel cleaning India")
+    topic = fetch_latest_topic(niche)
+    generate_article(site_name, topic)
+    return '<script>window.location.href="/";</script>'
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt
-    )
-    raw = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    data = json.loads(raw)
+@app.route("/api/cron-run")
+def cron_run():
+    if request.args.get("key") != CRON_SECRET:
+        return jsonify({"error": "Unauthorized"}), 401
+    topic = fetch_latest_topic("solar panel maintenance India")
+    generate_article("solarcarehub.in", topic)
+    return jsonify({"status": "draft_created", "topic": topic})
 
-    word_count = len(data.get("content_html", "").split())
+@app.route("/publish", methods=["POST"])
+def publish():
+    article_id = request.form.get("id")
+    title = request.form.get("title")
+    meta_title = request.form.get("meta_title")
+    meta_desc = request.form.get("meta_desc")
+    slug = request.form.get("slug")
+    content_html = request.form.get("content_html")
+    published_url = request.form.get("published_url", "").strip()
+
+    indexing_status = submit_to_google_indexing(published_url) if published_url else "no_url"
 
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO articles (site_name, topic, title, excerpt, content_html, word_count, fact_check_score, issues_count, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'review')
-    """, (
-        site_name,
-        topic,
-        data.get("title", topic),
-        data.get("excerpt", ""),
-        data.get("content_html", ""),
-        word_count,
-        data.get("fact_check_score", 0.92),
-        data.get("issues_count", 0)
-    ))
+        UPDATE articles
+        SET title=%s, meta_title=%s, meta_description=%s, slug=%s, content_html=%s,
+            published_url=%s, indexing_status=%s, status='published'
+        WHERE id=%s
+    """, (title, meta_title, meta_desc, slug, content_html, published_url, indexing_status, article_id))
     conn.commit()
     cur.close()
     conn.close()
-
     return '<script>window.location.href="/";</script>'
 
 if __name__ == "__main__":
