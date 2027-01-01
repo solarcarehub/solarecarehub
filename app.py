@@ -7,8 +7,6 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify, render_template_string
 from google import genai
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
 
 app = Flask(__name__)
 
@@ -16,8 +14,12 @@ app = Flask(__name__)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
-# Google Search Console Indexing API JSON (pura JSON string environment variable mein daalein)
-GSC_SERVICE_ACCOUNT_JSON = os.environ.get("GSC_SERVICE_ACCOUNT_JSON")
+
+# Hostinger Webhook (solarcarehub.in)
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://solarcarehub.in/webhook_blog.php")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "solarcare_secret_2027")
+# IndexNow API Key (optional, Bing/Yandex instant indexing ke liye)
+INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -66,31 +68,27 @@ def fetch_latest_topic(niche_query):
     url = f"https://news.google.com/rss/search?q={requests.utils.quote(niche_query)}&hl=en-IN&gl=IN&ceid=IN:en"
     feed = feedparser.parse(url)
     if feed.entries:
-        top = feed.entries[0]
-        return top.title
+        return feed.entries[0].title
     return niche_query
 
-# 2. Google Search Console Indexing API
-def submit_to_google_indexing(page_url):
-    if not GSC_SERVICE_ACCOUNT_JSON:
-        return "skipped (GSC_SERVICE_ACCOUNT_JSON missing)"
+# 2. IndexNow Instant Indexing (Bing, Yandex, DuckDuckGo)
+def ping_indexnow(page_url):
+    if not INDEXNOW_KEY:
+        return "sitemap_updated"
     try:
-        info = json.loads(GSC_SERVICE_ACCOUNT_JSON)
-        creds = service_account.Credentials.from_service_account_info(
-            info, scopes=["https://www.googleapis.com/auth/indexing"]
-        )
-        service = build("indexing", "v3", credentials=creds)
-        body = {"url": page_url, "type": "URL_UPDATED"}
-        service.urlNotifications().publish(body=body).execute()
-        return "indexed_submitted"
+        endpoint = f"https://api.indexnow.org/indexnow?url={requests.utils.quote(page_url)}&key={INDEXNOW_KEY}"
+        r = requests.get(endpoint, timeout=10)
+        if r.status_code in (200, 202):
+            return "sitemap + indexnow_ok"
+        return f"sitemap_ok (indexnow {r.status_code})"
     except Exception as e:
-        return f"error: {str(e)}"
+        return f"sitemap_ok (indexnow err)"
 
 # 3. Gemini SEO + AEO + GEO Content Generator + Fact-Check
 def generate_article(site_name, topic):
     prompt = f"""
     You are an expert SEO, AEO (Answer Engine Optimization), and GEO (Generative Engine Optimization) writer.
-    Write a comprehensive, fact-checked blog post for website '{site_name}' on topic: '{topic}'.
+    Write a comprehensive, fact-checked blog post (450+ words) for website '{site_name}' on topic: '{topic}'.
     Return ONLY a valid JSON object with these exact keys:
     {{
       "title": "Catchy SEO Title",
@@ -160,7 +158,7 @@ DASHBOARD_HTML = """
     .pill.published { background: #dcfce7; color: #166534; }
     .excerpt { color: #475569; font-size: 14px; margin-bottom: 12px; line-height: 1.5; }
     .meta { font-size: 12px; color: #64748b; margin-bottom: 14px; }
-    .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
+    .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
     .btn:hover { background: #4338ca; }
     .btn-green { background: #16a34a; }
     .btn-red { background: #dc2626; }
@@ -180,12 +178,11 @@ DASHBOARD_HTML = """
   </div>
   <div class="main">
     <h1>Review</h1>
-    <div class="subtitle">Read, edit and publish before anything goes live · SEO + AEO + GEO Ready</div>
+    <div class="subtitle">Read, edit and publish directly to solarcarehub.in · SEO + AEO + GEO Ready</div>
 
     <form class="run-box" method="POST" action="/generate">
       <select name="site_name" style="width:180px;">
         <option value="solarcarehub.in">solarcarehub.in</option>
-        <option value="digitaltoai.in">digitaltoai.in</option>
       </select>
       <input type="text" name="topic" style="flex:1;min-width:220px;" placeholder="Enter topic (ya khaali chhodein auto-search ke liye)" />
       <button type="submit" class="btn">+ Generate Draft</button>
@@ -201,9 +198,12 @@ DASHBOARD_HTML = """
       <div class="meta">
         {{ a.site_name }} · {{ a.word_count }} words · topic {{ a.topic }} · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
         {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
-        {% if a.indexing_status != 'pending' %} · GSC: <b>{{ a.indexing_status }}</b>{% endif %}
+        {% if a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
       </div>
       <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
+      {% if a.published_url %}
+        <a class="btn btn-green" href="{{ a.published_url }}" target="_blank" style="margin-left:8px;">View Live Post</a>
+      {% endif %}
     </div>
     {% else %}
     <div class="card">No drafts yet. Upar topic daalein ya sidebar mein <b>+ Auto Find Topic</b> par click karein!</div>
@@ -213,7 +213,7 @@ DASHBOARD_HTML = """
   <!-- Review & Edit Modal -->
   <div id="editModal" class="modal">
     <div class="modal-content">
-      <h2>Review &amp; Edit Draft</h2>
+      <h2>Review &amp; Publish to solarcarehub.in</h2>
       <form method="POST" action="/publish">
         <input type="hidden" name="id" id="m_id" />
         <label>Title</label>
@@ -226,11 +226,9 @@ DASHBOARD_HTML = """
         <input type="text" name="slug" id="m_slug" />
         <label>Content HTML (AEO + GEO + FAQ)</label>
         <textarea name="content_html" id="m_html" rows="10"></textarea>
-        <label>Published URL (Google Indexing API ke liye)</label>
-        <input type="text" name="published_url" id="m_url" placeholder="[https://solarcarehub.in/blog/slug](https://solarcarehub.in/blog/slug)" />
         <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;">
           <button type="button" class="btn btn-red" onclick="closeModal()">Close</button>
-          <button type="submit" class="btn btn-green">Approve &amp; Submit to GSC</button>
+          <button type="submit" class="btn btn-green">Approve &amp; Publish Live</button>
         </div>
       </form>
     </div>
@@ -244,7 +242,6 @@ DASHBOARD_HTML = """
       document.getElementById('m_meta_desc').value = a.meta_description || '';
       document.getElementById('m_slug').value = a.slug || '';
       document.getElementById('m_html').value = a.content_html || '';
-      document.getElementById('m_url').value = a.published_url || ('https://' + a.site_name + '/blog/' + (a.slug || 'post'));
       document.getElementById('editModal').style.display = 'flex';
     }
     function closeModal() {
@@ -273,8 +270,7 @@ def generate():
     site_name = request.form.get("site_name", "solarcarehub.in")
     topic = request.form.get("topic", "").strip()
     if not topic:
-        niche = "solar panel cleaning India" if "solar" in site_name else "AI digital marketing SEO trends"
-        topic = fetch_latest_topic(niche)
+        topic = fetch_latest_topic("solar panel cleaning maintenance India")
     generate_article(site_name, topic)
     return '<script>window.location.href="/";</script>'
 
@@ -302,12 +298,35 @@ def publish():
     meta_desc = request.form.get("meta_desc")
     slug = request.form.get("slug")
     content_html = request.form.get("content_html")
-    published_url = request.form.get("published_url", "").strip()
 
-    indexing_status = submit_to_google_indexing(published_url) if published_url else "no_url"
-
+    # Fetch schema_json from DB
     conn = get_db()
     cur = conn.cursor()
+    cur.execute("SELECT schema_json FROM articles WHERE id=%s", (article_id,))
+    row = cur.fetchone()
+    schema_json = row["schema_json"] if row else ""
+
+    # Push to solarcarehub.in webhook
+    payload = {
+        "secret": WEBHOOK_SECRET,
+        "title": title,
+        "meta_title": meta_title,
+        "meta_description": meta_desc,
+        "slug": slug,
+        "content_html": content_html,
+        "schema_json": schema_json
+    }
+    published_url = ""
+    indexing_status = "webhook_failed"
+    try:
+        r = requests.post(WEBHOOK_URL, json=payload, timeout=15)
+        res = r.json()
+        if res.get("status") == "success":
+            published_url = res.get("published_url", "")
+            indexing_status = ping_indexnow(published_url)
+    except Exception as e:
+        indexing_status = f"error: {str(e)}"
+
     cur.execute("""
         UPDATE articles
         SET title=%s, meta_title=%s, meta_description=%s, slug=%s, content_html=%s,
