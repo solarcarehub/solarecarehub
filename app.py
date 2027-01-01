@@ -46,7 +46,7 @@ def init_db():
 
 init_db()
 
-# Simple Dark-Sidebar + Review Cards UI
+# Dark-Sidebar + Review Cards UI
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -147,7 +147,7 @@ def generate():
     """
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt
     )
     raw = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
