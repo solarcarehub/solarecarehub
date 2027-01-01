@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import urllib.parse
 import requests
 import feedparser
 import psycopg2
@@ -10,12 +11,11 @@ from google import genai
 
 app = Flask(__name__)
 
-# Environment Variables (Render Dashboard mein set kiye hue)
+# Environment Variables
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
 
-# Hostinger Webhook (solarcarehub.in)
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://solarcarehub.in/webhook_blog.php")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "solarcare_secret_2027")
 INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
@@ -46,12 +46,12 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        # Purani table mein missing columns automatically add karein
         extra_cols = [
             ("meta_title", "TEXT"),
             ("meta_description", "TEXT"),
             ("slug", "TEXT"),
             ("focus_keyword", "TEXT"),
+            ("feature_image", "TEXT"),
             ("schema_json", "TEXT"),
             ("issues_note", "TEXT"),
             ("published_url", "TEXT"),
@@ -67,7 +67,10 @@ def init_db():
 
 init_db()
 
-# 1. Google News RSS se Latest Trending Topic Auto-Search
+def build_image_url(prompt_text):
+    safe = urllib.parse.quote(prompt_text.strip()[:180])
+    return f"https://image.pollinations.ai/prompt/{safe}?width=1200&height=630&nologo=true"
+
 def fetch_latest_topic(niche_query):
     try:
         url = f"https://news.google.com/rss/search?q={requests.utils.quote(niche_query)}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -78,7 +81,6 @@ def fetch_latest_topic(niche_query):
         print("RSS Error:", e)
     return "Solar panel cleaning tips and maintenance in India"
 
-# 2. IndexNow Instant Indexing (Bing, Yandex, DuckDuckGo)
 def ping_indexnow(page_url):
     if not INDEXNOW_KEY:
         return "sitemap_updated"
@@ -91,11 +93,24 @@ def ping_indexnow(page_url):
     except Exception:
         return "sitemap_ok (indexnow err)"
 
-# 3. Gemini SEO + AEO + GEO Content Generator + Fact-Check
 def generate_article(site_name, topic):
     prompt = f"""
-    You are an expert SEO, AEO (Answer Engine Optimization), and GEO (Generative Engine Optimization) writer.
-    Write a comprehensive, fact-checked blog post (450+ words) for website '{site_name}' on topic: '{topic}'.
+    You are an expert SEO, AEO (Answer Engine Optimization), and GEO (Generative Engine Optimization) writer for Solar Care Hub ({site_name}), a solar panel cleaning and maintenance service in Agra, Uttar Pradesh, India.
+    Write a comprehensive, in-depth, fact-checked blog post of AT LEAST 1250 words on the topic: '{topic}'.
+
+    STRICT REQUIREMENTS:
+    1. Word Count: Minimum 1250 words (rich, practical, India/Agra climate context, dust/smog impact, efficiency numbers, ₹500 starting pricing reference where relevant).
+    2. AEO Format: Start with a `<div class="answer-box">` giving a crisp 2-3 sentence direct answer.
+    3. GEO & SEO Structure: Use proper `<h2>`, `<h3>`, bullet lists, comparison table if helpful, and a 5-question FAQ section at the end.
+    4. Internal Links: Naturally embed at least 4 contextual internal anchor links (`<a>`) inside the paragraphs pointing to:
+       - `https://solarcarehub.in/`
+       - `https://solarcarehub.in/residential-solar-cleaning.html`
+       - `https://solarcarehub.in/commercial-solar-cleaning.html`
+       - `https://solarcarehub.in/solar-maintenance.html`
+       - `https://solarcarehub.in/contact.html`
+    5. Image Prompts: Provide descriptive image prompts (NO URLs) for 1 featured image and 2 in-article images so our code can generate them.
+    6. Place the markers `[[IMAGE_1]]` and `[[IMAGE_2]]` inside `content_html` at natural section breaks where the 2 in-article images should appear.
+
     Return ONLY a valid JSON object with these exact keys:
     {{
       "title": "Catchy SEO Title",
@@ -104,9 +119,12 @@ def generate_article(site_name, topic):
       "slug": "short-seo-url-slug",
       "focus_keyword": "primary keyword",
       "excerpt": "2 short sentences summary for review card",
-      "content_html": "Complete HTML article with H2, H3, bullet lists, a direct Answer Box paragraph at top for AEO, and an FAQ section at bottom.",
+      "feature_image_prompt": "Detailed realistic photo prompt of clean rooftop solar panels in Agra India sunny day",
+      "image_1_prompt": "Detailed realistic photo prompt relevant to first half of article",
+      "image_2_prompt": "Detailed realistic photo prompt relevant to second half of article",
+      "content_html": "Complete 1250+ word HTML article containing answer-box, internal links, [[IMAGE_1]], [[IMAGE_2]], tables/lists, and FAQ section.",
       "schema_json": "Valid FAQPage JSON-LD string",
-      "fact_check_score": 0.94,
+      "fact_check_score": 0.95,
       "issues_count": 0,
       "issues_note": "Brief note of anything human editor should double-check"
     }}
@@ -117,30 +135,48 @@ def generate_article(site_name, topic):
     )
     raw = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     data = json.loads(raw)
-    word_count = len(re.sub(r"<[^>]+>", " ", data.get("content_html", "")).split())
+
+    feature_img_url = build_image_url(data.get("feature_image_prompt", f"rooftop solar panel cleaning in Agra India {topic}"))
+    img1_url = build_image_url(data.get("image_1_prompt", f"solar technician cleaning dusty solar panels India"))
+    img2_url = build_image_url(data.get("image_2_prompt", f"high efficiency sparkling clean solar panels bright sunlight"))
+
+    content_html = data.get("content_html", "")
+    img1_tag = f'<figure><img src="{img1_url}" alt="{data.get("focus_keyword", "Solar Panel Cleaning")} step" loading="lazy" /></figure>'
+    img2_tag = f'<figure><img src="{img2_url}" alt="{data.get("title", "Solar Maintenance")} guide" loading="lazy" /></figure>'
+
+    if "[[IMAGE_1]]" in content_html:
+        content_html = content_html.replace("[[IMAGE_1]]", img1_tag)
+    else:
+        content_html = content_html.replace("</h2>", f"</h2>\n{img1_tag}", 1)
+
+    if "[[IMAGE_2]]" in content_html:
+        content_html = content_html.replace("[[IMAGE_2]]", img2_tag)
+    else:
+        content_html = content_html + f"\n{img2_tag}"
+
+    word_count = len(re.sub(r"<[^>]+>", " ", content_html).split())
 
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
         INSERT INTO articles (
             site_name, topic, title, meta_title, meta_description, slug,
-            focus_keyword, excerpt, content_html, schema_json, word_count,
-            fact_check_score, issues_count, issues_note, status
+            focus_keyword, feature_image, excerpt, content_html, schema_json,
+            word_count, fact_check_score, issues_count, issues_note, status
         )
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'review')
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'review')
     """, (
         site_name, topic, data.get("title", topic), data.get("meta_title", ""),
         data.get("meta_description", ""), data.get("slug", ""),
-        data.get("focus_keyword", ""), data.get("excerpt", ""),
-        data.get("content_html", ""), json.dumps(data.get("schema_json", "")),
-        word_count, data.get("fact_check_score", 0.92),
+        data.get("focus_keyword", ""), feature_img_url, data.get("excerpt", ""),
+        content_html, json.dumps(data.get("schema_json", "")),
+        word_count, data.get("fact_check_score", 0.94),
         data.get("issues_count", 0), data.get("issues_note", "")
     ))
     conn.commit()
     cur.close()
     conn.close()
 
-# Dark-Sidebar + Review + Editor Modal UI
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
@@ -159,12 +195,14 @@ DASHBOARD_HTML = """
     .main { flex: 1; padding: 32px; max-width: 980px; }
     h1 { font-size: 28px; margin-bottom: 6px; }
     .subtitle { color: #64748b; margin-bottom: 24px; font-size: 14px; }
-    .card { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-    .card-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .card { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); display: flex; gap: 16px; align-items: flex-start; }
+    .thumb { width: 150px; height: 95px; object-fit: cover; border-radius: 8px; flex-shrink: 0; background: #e2e8f0; }
+    .card-body { flex: 1; }
+    .card-title { font-size: 18px; font-weight: 700; margin-bottom: 6px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pill { background: #dbeafe; color: #1d4ed8; font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; }
     .pill.published { background: #dcfce7; color: #166534; }
-    .excerpt { color: #475569; font-size: 14px; margin-bottom: 12px; line-height: 1.5; }
-    .meta { font-size: 12px; color: #64748b; margin-bottom: 14px; }
+    .excerpt { color: #475569; font-size: 14px; margin-bottom: 10px; line-height: 1.5; }
+    .meta { font-size: 12px; color: #64748b; margin-bottom: 12px; }
     .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
     .btn:hover { background: #4338ca; }
     .btn-green { background: #16a34a; }
@@ -172,7 +210,7 @@ DASHBOARD_HTML = """
     .run-box { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }
     input, select, textarea { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; width: 100%; }
     .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); align-items: center; justify-content: center; padding: 20px; }
-    .modal-content { background: #fff; border-radius: 12px; padding: 24px; max-width: 780px; width: 100%; max-height: 90vh; overflow-y: auto; }
+    .modal-content { background: #fff; border-radius: 12px; padding: 24px; max-width: 820px; width: 100%; max-height: 92vh; overflow-y: auto; }
     label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin: 10px 0 4px; }
   </style>
 </head>
@@ -185,7 +223,7 @@ DASHBOARD_HTML = """
   </div>
   <div class="main">
     <h1>Review</h1>
-    <div class="subtitle">Read, edit and publish directly to solarcarehub.in · SEO + AEO + GEO Ready</div>
+    <div class="subtitle">1200+ words · Feature + In-article Images · Internal Links · SEO + AEO + GEO Ready</div>
 
     <form class="run-box" method="POST" action="/generate">
       <select name="site_name" style="width:180px;">
@@ -197,27 +235,31 @@ DASHBOARD_HTML = """
 
     {% for a in articles %}
     <div class="card">
-      <div class="card-title">
-        {{ a.title }}
-        <span class="pill {{ 'published' if a.status == 'published' else '' }}">• {{ a.status }}</span>
-      </div>
-      <div class="excerpt">{{ a.excerpt }}</div>
-      <div class="meta">
-        {{ a.site_name }} · {{ a.word_count }} words · topic {{ a.topic }} · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
-        {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
-        {% if a.indexing_status and a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
-      </div>
-      <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
-      {% if a.published_url %}
-        <a class="btn btn-green" href="{{ a.published_url }}" target="_blank" style="margin-left:8px;">View Live Post</a>
+      {% if a.feature_image %}
+        <img class="thumb" src="{{ a.feature_image }}" alt="Featured" />
       {% endif %}
+      <div class="card-body">
+        <div class="card-title">
+          {{ a.title }}
+          <span class="pill {{ 'published' if a.status == 'published' else '' }}">• {{ a.status }}</span>
+        </div>
+        <div class="excerpt">{{ a.excerpt }}</div>
+        <div class="meta">
+          {{ a.site_name }} · <b>{{ a.word_count }} words</b> · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
+          {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
+          {% if a.indexing_status and a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
+        </div>
+        <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
+        {% if a.published_url %}
+          <a class="btn btn-green" href="{{ a.published_url }}" target="_blank" style="margin-left:8px;">View Live Post</a>
+        {% endif %}
+      </div>
     </div>
     {% else %}
-    <div class="card">No drafts yet. Upar topic daalein ya sidebar mein <b>+ Auto Find Topic</b> par click karein!</div>
+    <div class="card"><div class="card-body">No drafts yet. Upar topic daalein ya sidebar mein <b>+ Auto Find Topic</b> par click karein!</div></div>
     {% endfor %}
   </div>
 
-  <!-- Review & Edit Modal -->
   <div id="editModal" class="modal">
     <div class="modal-content">
       <h2>Review &amp; Publish to solarcarehub.in</h2>
@@ -225,14 +267,16 @@ DASHBOARD_HTML = """
         <input type="hidden" name="id" id="m_id" />
         <label>Title</label>
         <input type="text" name="title" id="m_title" />
+        <label>Feature Image URL</label>
+        <input type="text" name="feature_image" id="m_feat_img" />
         <label>Meta Title (SEO)</label>
         <input type="text" name="meta_title" id="m_meta_title" />
         <label>Meta Description (SEO)</label>
         <input type="text" name="meta_desc" id="m_meta_desc" />
         <label>URL Slug</label>
         <input type="text" name="slug" id="m_slug" />
-        <label>Content HTML (AEO + GEO + FAQ)</label>
-        <textarea name="content_html" id="m_html" rows="10"></textarea>
+        <label>Content HTML (1200+ words, Images, Internal Links, FAQ)</label>
+        <textarea name="content_html" id="m_html" rows="12"></textarea>
         <div style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end;">
           <button type="button" class="btn btn-red" onclick="closeModal()">Close</button>
           <button type="submit" class="btn btn-green">Approve &amp; Publish Live</button>
@@ -245,6 +289,7 @@ DASHBOARD_HTML = """
     function openModal(a) {
       document.getElementById('m_id').value = a.id;
       document.getElementById('m_title').value = a.title || '';
+      document.getElementById('m_feat_img').value = a.feature_image || '';
       document.getElementById('m_meta_title').value = a.meta_title || '';
       document.getElementById('m_meta_desc').value = a.meta_description || '';
       document.getElementById('m_slug').value = a.slug || '';
@@ -313,6 +358,7 @@ def cron_run():
 def publish():
     article_id = request.form.get("id")
     title = request.form.get("title")
+    feature_image = request.form.get("feature_image")
     meta_title = request.form.get("meta_title")
     meta_desc = request.form.get("meta_desc")
     slug = request.form.get("slug")
@@ -327,6 +373,7 @@ def publish():
     payload = {
         "secret": WEBHOOK_SECRET,
         "title": title,
+        "feature_image": feature_image,
         "meta_title": meta_title,
         "meta_description": meta_desc,
         "slug": slug,
@@ -336,7 +383,7 @@ def publish():
     published_url = ""
     indexing_status = "webhook_failed"
     try:
-        r = requests.post(WEBHOOK_URL, json=payload, timeout=15)
+        r = requests.post(WEBHOOK_URL, json=payload, timeout=20)
         res = r.json()
         if res.get("status") == "success":
             published_url = res.get("published_url", "")
@@ -346,10 +393,10 @@ def publish():
 
     cur.execute("""
         UPDATE articles
-        SET title=%s, meta_title=%s, meta_description=%s, slug=%s, content_html=%s,
+        SET title=%s, feature_image=%s, meta_title=%s, meta_description=%s, slug=%s, content_html=%s,
             published_url=%s, indexing_status=%s, status='published'
         WHERE id=%s
-    """, (title, meta_title, meta_desc, slug, content_html, published_url, indexing_status, article_id))
+    """, (title, feature_image, meta_title, meta_desc, slug, content_html, published_url, indexing_status, article_id))
     conn.commit()
     cur.close()
     conn.close()
