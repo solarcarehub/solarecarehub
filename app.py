@@ -6,16 +6,15 @@ import requests
 import feedparser
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from flask import Flask, request, jsonify, render_template_string
+from flask import Flask, request, jsonify, render_template_string, redirect
 from google import genai
 
 app = Flask(__name__)
 
-# Environment Variables
+# Environment Variables (Render Dashboard)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 CRON_SECRET = os.environ.get("CRON_SECRET", "ghs9_secret_key")
-
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://solarcarehub.in/webhook_blog.php")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "solarcare_secret_2027")
 INDEXNOW_KEY = os.environ.get("INDEXNOW_KEY", "")
@@ -59,6 +58,26 @@ def init_db():
         ]
         for col, col_type in extra_cols:
             cur.execute(f"ALTER TABLE articles ADD COLUMN IF NOT EXISTS {col} {col_type};")
+
+        # Topics table (Auto-search ke liye)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS topics (
+                id SERIAL PRIMARY KEY,
+                site_name TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("SELECT COUNT(*) AS cnt FROM topics;")
+        if cur.fetchone()["cnt"] == 0:
+            default_topics = [
+                ("solarcarehub.in", "solar panel cleaning Agra"),
+                ("solarcarehub.in", "solar panel maintenance tips India"),
+                ("solarcarehub.in", "rooftop solar efficiency dust India")
+            ]
+            for s, k in default_topics:
+                cur.execute("INSERT INTO topics (site_name, keyword) VALUES (%s, %s);", (s, k))
+
         conn.commit()
         cur.close()
         conn.close()
@@ -79,7 +98,7 @@ def fetch_latest_topic(niche_query):
             return feed.entries[0].title
     except Exception as e:
         print("RSS Error:", e)
-    return "Solar panel cleaning tips and maintenance in India"
+    return niche_query
 
 def ping_indexnow(page_url):
     if not INDEXNOW_KEY:
@@ -91,7 +110,7 @@ def ping_indexnow(page_url):
             return "sitemap + indexnow_ok"
         return f"sitemap_ok (indexnow {r.status_code})"
     except Exception:
-        return "sitemap_ok (indexnow err)"
+        return "sitemap_ok"
 
 def generate_article(site_name, topic):
     prompt = f"""
@@ -102,14 +121,13 @@ def generate_article(site_name, topic):
     1. Word Count: Minimum 1250 words (rich, practical, India/Agra climate context, dust/smog impact, efficiency numbers, ₹500 starting pricing reference where relevant).
     2. AEO Format: Start with a `<div class="answer-box">` giving a crisp 2-3 sentence direct answer.
     3. GEO & SEO Structure: Use proper `<h2>`, `<h3>`, bullet lists, comparison table if helpful, and a 5-question FAQ section at the end.
-    4. Internal Links: Naturally embed at least 4 contextual internal anchor links (`<a>`) inside the paragraphs pointing to:
+    4. Internal Links: Naturally embed at least 4 contextual internal anchor links (`<a>`) inside paragraphs pointing to:
        - `https://solarcarehub.in/`
        - `https://solarcarehub.in/residential-solar-cleaning.html`
        - `https://solarcarehub.in/commercial-solar-cleaning.html`
        - `https://solarcarehub.in/solar-maintenance.html`
        - `https://solarcarehub.in/contact.html`
-    5. Image Prompts: Provide descriptive image prompts (NO URLs) for 1 featured image and 2 in-article images so our code can generate them.
-    6. Place the markers `[[IMAGE_1]]` and `[[IMAGE_2]]` inside `content_html` at natural section breaks where the 2 in-article images should appear.
+    5. Image Markers: Place `[[IMAGE_1]]` and `[[IMAGE_2]]` inside `content_html` at natural section breaks.
 
     Return ONLY a valid JSON object with these exact keys:
     {{
@@ -119,9 +137,9 @@ def generate_article(site_name, topic):
       "slug": "short-seo-url-slug",
       "focus_keyword": "primary keyword",
       "excerpt": "2 short sentences summary for review card",
-      "feature_image_prompt": "Detailed realistic photo prompt of clean rooftop solar panels in Agra India sunny day",
-      "image_1_prompt": "Detailed realistic photo prompt relevant to first half of article",
-      "image_2_prompt": "Detailed realistic photo prompt relevant to second half of article",
+      "feature_image_prompt": "Realistic photo of clean rooftop solar panels in Agra India sunny day",
+      "image_1_prompt": "Realistic photo relevant to first half of article",
+      "image_2_prompt": "Realistic photo relevant to second half of article",
       "content_html": "Complete 1250+ word HTML article containing answer-box, internal links, [[IMAGE_1]], [[IMAGE_2]], tables/lists, and FAQ section.",
       "schema_json": "Valid FAQPage JSON-LD string",
       "fact_check_score": 0.95,
@@ -137,8 +155,8 @@ def generate_article(site_name, topic):
     data = json.loads(raw)
 
     feature_img_url = build_image_url(data.get("feature_image_prompt", f"rooftop solar panel cleaning in Agra India {topic}"))
-    img1_url = build_image_url(data.get("image_1_prompt", f"solar technician cleaning dusty solar panels India"))
-    img2_url = build_image_url(data.get("image_2_prompt", f"high efficiency sparkling clean solar panels bright sunlight"))
+    img1_url = build_image_url(data.get("image_1_prompt", "solar technician cleaning dusty solar panels India"))
+    img2_url = build_image_url(data.get("image_2_prompt", "sparkling clean solar panels bright sunlight"))
 
     content_html = data.get("content_html", "")
     img1_tag = f'<figure><img src="{img1_url}" alt="{data.get("focus_keyword", "Solar Panel Cleaning")} step" loading="lazy" /></figure>'
@@ -187,15 +205,25 @@ DASHBOARD_HTML = """
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
     body { display: flex; min-height: 100vh; background: #f4f5f7; color: #1e293b; }
-    .sidebar { width: 250px; background: #0f172a; color: #e2e8f0; padding: 24px 16px; display: flex; flex-direction: column; }
-    .brand { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 4px; }
-    .sub { font-size: 12px; color: #94a3b8; margin-bottom: 24px; }
-    .nav-btn { background: transparent; border: none; color: #cbd5e1; text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 6px; text-decoration: none; display: block; }
+    .sidebar { width: 250px; background: #0f172a; color: #e2e8f0; padding: 24px 16px; display: flex; flex-direction: column; flex-shrink: 0; }
+    .brand { font-size: 18px; font-weight: 700; color: #fff; margin-bottom: 2px; }
+    .sub { font-size: 12px; color: #94a3b8; margin-bottom: 18px; }
+    .site-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; margin-bottom: 6px; }
+    .site-box { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 20px; width: 100%; }
+    .nav-btn { background: transparent; border: none; color: #cbd5e1; text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; margin-bottom: 4px; text-decoration: none; display: flex; align-items: center; justify-content: space-between; }
     .nav-btn.active, .nav-btn:hover { background: #1e293b; color: #fff; }
-    .main { flex: 1; padding: 32px; max-width: 980px; }
+    .badge { background: #4f46e5; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+    .main { flex: 1; padding: 32px; max-width: 1040px; overflow-x: hidden; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
     h1 { font-size: 28px; margin-bottom: 6px; }
     .subtitle { color: #64748b; margin-bottom: 24px; font-size: 14px; }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .stat-card { background: #fff; padding: 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.07); }
+    .stat-label { font-size: 12px; color: #64748b; margin-bottom: 6px; font-weight: 600; }
+    .stat-val { font-size: 28px; font-weight: 800; color: #0f172a; }
     .card { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); display: flex; gap: 16px; align-items: flex-start; }
+    .card-col { background: #fff; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
     .thumb { width: 150px; height: 95px; object-fit: cover; border-radius: 8px; flex-shrink: 0; background: #e2e8f0; }
     .card-body { flex: 1; }
     .card-title { font-size: 18px; font-weight: 700; margin-bottom: 6px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -203,63 +231,205 @@ DASHBOARD_HTML = """
     .pill.published { background: #dcfce7; color: #166534; }
     .excerpt { color: #475569; font-size: 14px; margin-bottom: 10px; line-height: 1.5; }
     .meta { font-size: 12px; color: #64748b; margin-bottom: 12px; }
-    .btn { background: #4f46e5; color: #fff; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
+    .btn { background: #4f46e5; color: #fff; border: none; padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration: none; display: inline-block; }
     .btn:hover { background: #4338ca; }
     .btn-green { background: #16a34a; }
     .btn-red { background: #dc2626; }
     .run-box { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }
     input, select, textarea { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; width: 100%; }
-    .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); align-items: center; justify-content: center; padding: 20px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid #e2e8f0; }
+    th { color: #64748b; font-size: 12px; text-transform: uppercase; }
+    .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55); align-items: center; justify-content: center; padding: 20px; z-index: 1000; }
     .modal-content { background: #fff; border-radius: 12px; padding: 24px; max-width: 820px; width: 100%; max-height: 92vh; overflow-y: auto; }
     label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin: 10px 0 4px; }
+    @media (max-width: 768px) {
+      body { flex-direction: column; }
+      .sidebar { width: 100%; }
+      .card { flex-direction: column; }
+      .thumb { width: 100%; height: 180px; }
+    }
   </style>
 </head>
 <body>
   <div class="sidebar">
     <div class="brand">Content Agent</div>
     <div class="sub">Newsroom autopilot</div>
-    <a class="nav-btn active" href="/">Review ({{ review_count }})</a>
-    <a class="nav-btn" href="/auto-find?site=solarcarehub.in&niche=solar+panel+cleaning+India">+ Auto Find Topic</a>
+    <div class="site-label">Active Site</div>
+    <select class="site-box">
+      <option value="solarcarehub.in">solarcarehub.in</option>
+    </select>
+
+    <a class="nav-btn" id="nav-overview" href="#overview" onclick="showTab('overview')">Overview</a>
+    <a class="nav-btn" id="nav-run" href="#run" onclick="showTab('run')">Run</a>
+    <a class="nav-btn" id="nav-review" href="#review" onclick="showTab('review')">
+      <span>Review</span>
+      <span class="badge">{{ review_count }}</span>
+    </a>
+    <a class="nav-btn" id="nav-history" href="#history" onclick="showTab('history')">History</a>
+    <a class="nav-btn" id="nav-analytics" href="#analytics" onclick="showTab('analytics')">Analytics</a>
+    <a class="nav-btn" id="nav-topics" href="#topics" onclick="showTab('topics')">Topics</a>
+    <a class="nav-btn" id="nav-settings" href="#settings" onclick="showTab('settings')">Settings</a>
   </div>
+
   <div class="main">
-    <h1>Review</h1>
-    <div class="subtitle">1200+ words · Feature + In-article Images · Internal Links · SEO + AEO + GEO Ready</div>
-
-    <form class="run-box" method="POST" action="/generate">
-      <select name="site_name" style="width:180px;">
-        <option value="solarcarehub.in">solarcarehub.in</option>
-      </select>
-      <input type="text" name="topic" style="flex:1;min-width:220px;" placeholder="Enter topic (ya khaali chhodein auto-search ke liye)" />
-      <button type="submit" class="btn">+ Generate Draft</button>
-    </form>
-
-    {% for a in articles %}
-    <div class="card">
-      {% if a.feature_image %}
-        <img class="thumb" src="{{ a.feature_image }}" alt="Featured" />
-      {% endif %}
-      <div class="card-body">
-        <div class="card-title">
-          {{ a.title }}
-          <span class="pill {{ 'published' if a.status == 'published' else '' }}">• {{ a.status }}</span>
+    <!-- 1. OVERVIEW -->
+    <div id="tab-overview" class="tab-pane">
+      <h1>Overview</h1>
+      <div class="subtitle">Real-time status of your newsroom autopilot · solarcarehub.in</div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">In Review</div><div class="stat-val">{{ review_count }}</div></div>
+        <div class="stat-card"><div class="stat-label">Published Live</div><div class="stat-val">{{ published_count }}</div></div>
+        <div class="stat-card"><div class="stat-label">Total Words</div><div class="stat-val">{{ total_words }}</div></div>
+        <div class="stat-card"><div class="stat-label">Avg Fact-Check</div><div class="stat-val">{{ avg_score }}</div></div>
+      </div>
+      <div class="card-col">
+        <h3>Quick Actions</h3>
+        <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap;">
+          <a class="btn" href="#run" onclick="showTab('run')">+ Generate New Draft</a>
+          <a class="btn btn-green" href="/auto-find?site=solarcarehub.in">+ Auto Find Trending Topic</a>
+          <a class="btn" style="background:#334155;" href="#review" onclick="showTab('review')">Open Review Queue</a>
         </div>
-        <div class="excerpt">{{ a.excerpt }}</div>
-        <div class="meta">
-          {{ a.site_name }} · <b>{{ a.word_count }} words</b> · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
-          {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
-          {% if a.indexing_status and a.indexing_status != 'pending' %} · Indexing: <b>{{ a.indexing_status }}</b>{% endif %}
-        </div>
-        <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
-        {% if a.published_url %}
-          <a class="btn btn-green" href="{{ a.published_url }}" target="_blank" style="margin-left:8px;">View Live Post</a>
-        {% endif %}
       </div>
     </div>
-    {% else %}
-    <div class="card"><div class="card-body">No drafts yet. Upar topic daalein ya sidebar mein <b>+ Auto Find Topic</b> par click karein!</div></div>
-    {% endfor %}
+
+    <!-- 2. RUN -->
+    <div id="tab-run" class="tab-pane">
+      <h1>Run Agent</h1>
+      <div class="subtitle">Generate a 1200+ word SEO + AEO + GEO blog draft with images &amp; internal links</div>
+      <div class="card-col">
+        <form method="POST" action="/generate">
+          <label>Target Website</label>
+          <select name="site_name"><option value="solarcarehub.in">solarcarehub.in</option></select>
+          <label>Custom Topic (ya khaali chhodein auto-search ke liye)</label>
+          <input type="text" name="topic" placeholder="e.g. Best solar panel cleaning schedule in Agra" />
+          <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;">
+            <button type="submit" class="btn">+ Generate Draft</button>
+            <a class="btn btn-green" href="/auto-find?site=solarcarehub.in">Auto-Search Latest Topic &amp; Draft</a>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 3. REVIEW -->
+    <div id="tab-review" class="tab-pane">
+      <h1>Review</h1>
+      <div class="subtitle">Read, edit and publish before anything goes live · solarcarehub.in</div>
+      {% for a in review_articles %}
+      <div class="card">
+        {% if a.feature_image %}<img class="thumb" src="{{ a.feature_image }}" alt="Featured" />{% endif %}
+        <div class="card-body">
+          <div class="card-title">{{ a.title }} <span class="pill">• {{ a.status }}</span></div>
+          <div class="excerpt">{{ a.excerpt }}</div>
+          <div class="meta">
+            {{ a.site_name }} · <b>{{ a.word_count }} words</b> · fact-check {{ a.fact_check_score }} · {{ a.issues_count }} issue(s)
+            {% if a.focus_keyword %} · kw: <b>{{ a.focus_keyword }}</b>{% endif %}
+          </div>
+          <button class="btn" onclick='openModal({{ a|tojson }})'>Open &amp; review</button>
+        </div>
+      </div>
+      {% else %}
+      <div class="card-col">No pending drafts in review. <a href="#run" onclick="showTab('run')" style="color:#4f46e5;font-weight:600;">Run agent</a> se naya draft banayein!</div>
+      {% endfor %}
+    </div>
+
+    <!-- 4. HISTORY -->
+    <div id="tab-history" class="tab-pane">
+      <h1>History</h1>
+      <div class="subtitle">All published blog posts &amp; indexing status</div>
+      {% for a in published_articles %}
+      <div class="card">
+        {% if a.feature_image %}<img class="thumb" src="{{ a.feature_image }}" alt="Featured" />{% endif %}
+        <div class="card-body">
+          <div class="card-title">{{ a.title }} <span class="pill published">• published</span></div>
+          <div class="excerpt">{{ a.excerpt }}</div>
+          <div class="meta">
+            <b>{{ a.word_count }} words</b> · Indexing: <b>{{ a.indexing_status }}</b>
+          </div>
+          <button class="btn" onclick='openModal({{ a|tojson }})'>Edit &amp; Republish</button>
+          {% if a.published_url %}
+            <a class="btn btn-green" href="{{ a.published_url }}" target="_blank" style="margin-left:8px;">View Live Post</a>
+          {% endif %}
+        </div>
+      </div>
+      {% else %}
+      <div class="card-col">Abhi tak koi post publish nahi hui hai.</div>
+      {% endfor %}
+    </div>
+
+    <!-- 5. ANALYTICS -->
+    <div id="tab-analytics" class="tab-pane">
+      <h1>Analytics</h1>
+      <div class="subtitle">Content output &amp; quality metrics</div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">Total Articles</div><div class="stat-val">{{ articles|length }}</div></div>
+        <div class="stat-card"><div class="stat-label">Avg Word Count</div><div class="stat-val">{{ avg_words }}</div></div>
+        <div class="stat-card"><div class="stat-label">Avg Fact-Check</div><div class="stat-val">{{ avg_score }}</div></div>
+      </div>
+      <div class="card-col">
+        <h3>Recent Focus Keywords</h3>
+        <table style="margin-top:12px;">
+          <thead><tr><th>Title</th><th>Keyword</th><th>Words</th><th>Status</th></tr></thead>
+          <tbody>
+            {% for a in articles[:15] %}
+            <tr>
+              <td>{{ a.title[:50] }}</td>
+              <td>{{ a.focus_keyword or '-' }}</td>
+              <td>{{ a.word_count }}</td>
+              <td><span class="pill {{ 'published' if a.status == 'published' else '' }}">{{ a.status }}</span></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 6. TOPICS -->
+    <div id="tab-topics" class="tab-pane">
+      <h1>Topics</h1>
+      <div class="subtitle">Manage target keywords for daily auto-search</div>
+      <div class="card-col">
+        <form class="run-box" method="POST" action="/topics/add" style="margin-bottom:0;">
+          <input type="text" name="keyword" style="flex:1;" placeholder="Add topic keyword (e.g. solar inverter cleaning India)" required />
+          <button type="submit" class="btn">+ Add Topic</button>
+        </form>
+      </div>
+      <div class="card-col">
+        <table>
+          <thead><tr><th>Keyword</th><th>Site</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for t in topics %}
+            <tr>
+              <td><b>{{ t.keyword }}</b></td>
+              <td>{{ t.site_name }}</td>
+              <td><a class="btn btn-red" style="padding:5px 12px;font-size:12px;" href="/topics/delete/{{ t.id }}">Delete</a></td>
+            </tr>
+            {% else %}
+            <tr><td colspan="3">No topics added yet.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 7. SETTINGS -->
+    <div id="tab-settings" class="tab-pane">
+      <h1>Settings</h1>
+      <div class="subtitle">Current agent configuration (Render Environment Variables)</div>
+      <div class="card-col">
+        <label>Webhook URL (solarcarehub.in)</label>
+        <input type="text" value="{{ webhook_url }}" readonly />
+        <label>Daily Cron Job URL (cron-job.org par lagayein)</label>
+        <input type="text" value="[https://solarecarehub.onrender.com/api/cron-run?key=](https://solarecarehub.onrender.com/api/cron-run?key=){{ cron_secret }}" readonly />
+        <label>Gemini Model</label>
+        <input type="text" value="gemini-3.5-flash-lite" readonly />
+        <label>IndexNow Key Status</label>
+        <input type="text" value="{{ 'Configured' if indexnow_ok else 'Not set (optional)' }}" readonly />
+      </div>
+    </div>
   </div>
 
+  <!-- Review & Edit Modal -->
   <div id="editModal" class="modal">
     <div class="modal-content">
       <h2>Review &amp; Publish to solarcarehub.in</h2>
@@ -286,6 +456,14 @@ DASHBOARD_HTML = """
   </div>
 
   <script>
+    function showTab(name) {
+      document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.nav-btn').forEach(el => el.classList.remove('active'));
+      const pane = document.getElementById('tab-' + name);
+      const nav = document.getElementById('nav-' + name);
+      if (pane) pane.classList.add('active');
+      if (nav) nav.classList.add('active');
+    }
     function openModal(a) {
       document.getElementById('m_id').value = a.id;
       document.getElementById('m_title').value = a.title || '';
@@ -299,6 +477,8 @@ DASHBOARD_HTML = """
     function closeModal() {
       document.getElementById('editModal').style.display = 'none';
     }
+    const hash = window.location.hash.replace('#', '');
+    showTab(['overview','run','review','history','analytics','topics','settings'].includes(hash) ? hash : 'review');
   </script>
 </body>
 </html>
@@ -306,19 +486,41 @@ DASHBOARD_HTML = """
 
 @app.route("/")
 def home():
-    articles = []
+    articles, topics = [], []
     if DATABASE_URL:
         try:
             conn = get_db()
             cur = conn.cursor()
-            cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 30;")
+            cur.execute("SELECT * FROM articles ORDER BY id DESC LIMIT 50;")
             articles = cur.fetchall()
+            cur.execute("SELECT * FROM topics ORDER BY id DESC;")
+            topics = cur.fetchall()
             cur.close()
             conn.close()
         except Exception as e:
             return f"<h3>Database Error:</h3><pre>{e}</pre>", 500
-    review_count = sum(1 for a in articles if a["status"] == "review")
-    return render_template_string(DASHBOARD_HTML, articles=articles, review_count=review_count)
+
+    review_articles = [a for a in articles if a["status"] == "review"]
+    published_articles = [a for a in articles if a["status"] == "published"]
+    total_words = sum((a["word_count"] or 0) for a in articles)
+    avg_words = round(total_words / len(articles)) if articles else 0
+    avg_score = round(sum((a["fact_check_score"] or 0.9) for a in articles) / len(articles), 2) if articles else 0.0
+
+    return render_template_string(
+        DASHBOARD_HTML,
+        articles=articles,
+        review_articles=review_articles,
+        published_articles=published_articles,
+        review_count=len(review_articles),
+        published_count=len(published_articles),
+        total_words=total_words,
+        avg_words=avg_words,
+        avg_score=avg_score,
+        topics=topics,
+        webhook_url=WEBHOOK_URL,
+        cron_secret=CRON_SECRET,
+        indexnow_ok=bool(INDEXNOW_KEY)
+    )
 
 @app.route("/generate", methods=["POST"])
 def generate():
@@ -328,7 +530,7 @@ def generate():
         if not topic:
             topic = fetch_latest_topic("solar panel cleaning maintenance India")
         generate_article(site_name, topic)
-        return '<script>window.location.href="/";</script>'
+        return redirect("/#review")
     except Exception as e:
         return f"<h3>Generate Error:</h3><pre>{e}</pre><br><a href='/'>← Back</a>", 500
 
@@ -336,19 +538,54 @@ def generate():
 def auto_find():
     try:
         site_name = request.args.get("site", "solarcarehub.in")
-        niche = request.args.get("niche", "solar panel cleaning India")
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT keyword FROM topics ORDER BY RANDOM() LIMIT 1;")
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        niche = row["keyword"] if row else "solar panel cleaning India"
         topic = fetch_latest_topic(niche)
         generate_article(site_name, topic)
-        return '<script>window.location.href="/";</script>'
+        return redirect("/#review")
     except Exception as e:
         return f"<h3>Auto Find Error:</h3><pre>{e}</pre><br><a href='/'>← Back</a>", 500
+
+@app.route("/topics/add", methods=["POST"])
+def add_topic():
+    kw = request.form.get("keyword", "").strip()
+    if kw:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO topics (site_name, keyword) VALUES (%s, %s);", ("solarcarehub.in", kw))
+        conn.commit()
+        cur.close()
+        conn.close()
+    return redirect("/#topics")
+
+@app.route("/topics/delete/<int:tid>")
+def delete_topic(tid):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM topics WHERE id=%s;", (tid,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return redirect("/#topics")
 
 @app.route("/api/cron-run")
 def cron_run():
     if request.args.get("key") != CRON_SECRET:
         return jsonify({"error": "Unauthorized"}), 401
     try:
-        topic = fetch_latest_topic("solar panel maintenance India")
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT keyword FROM topics ORDER BY RANDOM() LIMIT 1;")
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        niche = row["keyword"] if row else "solar panel maintenance India"
+        topic = fetch_latest_topic(niche)
         generate_article("solarcarehub.in", topic)
         return jsonify({"status": "draft_created", "topic": topic})
     except Exception as e:
@@ -400,7 +637,7 @@ def publish():
     conn.commit()
     cur.close()
     conn.close()
-    return '<script>window.location.href="/";</script>'
+    return redirect("/#history")
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
